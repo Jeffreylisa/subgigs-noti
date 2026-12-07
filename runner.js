@@ -1,3 +1,21 @@
+// Runs subgigs_script.js (the Tampermonkey userscript) inside headless Chrome,
+// 24/7, so it can live on Railway instead of your own browser tab.
+//
+// Env vars (set them in Railway → Variables):
+//   SG_USERNAME          your X username (no @)            — required
+//   SG_PASSWORD          your SubsGigs password            — required
+//   TELEGRAM_BOT_TOKEN   optional. Telegram gets only "Spots available" (a live
+//                        campaign with spots you can still take), "Spot saved",
+//                        and login-failure warnings.
+//   TELEGRAM_CHAT_ID     optional, your chat id
+//   TELEGRAM_VERBOSE     optional, 1 = also send every script notice and the
+//                        startup message (the old behaviour)
+//   STATUS_EVERY_MIN     optional, Telegram status + screenshot every N minutes
+//                        (default 0 = off). Send /status to the bot any time.
+//   PROFILE_DIR          optional, default /data/profile (mount a volume at /data)
+//   RESTART_HOURS        optional, fresh browser every N hours (default 6, 0 = never)
+//   SITE_URL             optional, default https://subsgigs-alpha.vercel.app
+
 const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright');
@@ -25,7 +43,7 @@ let startedAt = 0;
 let restarting = false;
 const warnedOnce = new Set();
 const processStartedAt = Date.now();
-const stats = { alerts: 0, lastAlert: null, restarts: 0 };
+const stats = { sent: 0, saved: 0, lastSaved: null, restarts: 0 };
 
 function log(...args) {
   console.log(new Date().toISOString(), ...args);
@@ -70,7 +88,7 @@ function healthOf(hud) {
   if (!hud) return '⚪ no badge yet (page still loading?)';
   if (/LOGIN FAILED|SET LOGIN|SIGNED OUT|REJECTED/.test(hud)) return '🔴 login problem';
   if (/PAUSED|VERCEL/.test(hud)) return '🟠 paused by Vercel rate limit';
-  if (/FEED DOWN/.test(hud)) return '🟠 spot feed not responding';
+  if (/WS CLOSED|WS ERROR|WS INIT/.test(hud)) return '🟠 live connection dropped (reconnecting)';
   if (/SNAG|TOKEN RISK|RENEW|AUTO LOGIN/.test(hud)) return '🟡 renewing login';
   return '🟢 running';
 }
@@ -85,8 +103,8 @@ async function sendStatus(reason) {
     `Badge: ${hud || '—'}`,
     `Page: ${url}`,
     `Up: ${ago(Date.now() - processStartedAt)} (browser ${ago(Date.now() - startedAt)}, ${stats.restarts} refreshes)`,
-    `Alerts sent: ${stats.alerts}`,
-    stats.lastAlert ? `Last alert: ${ago(Date.now() - stats.lastAlert)} ago` : 'Last alert: none yet',
+    `Saves sent: ${stats.sent} · Spots won: ${stats.saved}`,
+    stats.lastSaved ? `Last spot: ${ago(Date.now() - stats.lastSaved)} ago` : 'Last spot: none yet',
   ].join('\n');
 
   log(`[status] ${caption.replace(/\n/g, ' | ')}`);
@@ -101,9 +119,11 @@ async function sendStatus(reason) {
   if (!(shot && (await telegramPhoto(shot, caption)))) await telegram(caption);
 }
 
+// Lets you text /status to your bot and get a report back.
 async function listenForCommands() {
   if (!TG_TOKEN || !TG_CHAT) return;
   let offset = 0;
+  // Skip anything sent before this start.
   try {
     const r = await (await fetch(`${TG_API}/bot${TG_TOKEN}/getUpdates?offset=-1`)).json();
     if (r.ok && r.result.length) offset = r.result[r.result.length - 1].update_id + 1;
@@ -129,13 +149,16 @@ async function listenForCommands() {
   }
 }
 
-const TELEGRAM_TITLES = [/^spots available/i];
+// Telegram gets only these. Everything else the script announces (save sent,
+// already entered, release counts, ...) stays in the Railway logs.
+const TELEGRAM_TITLES = [/^spots available/i, /^spot saved/i];
 
 function onNotify(title, text) {
   log(`[notify] ${title} — ${String(text).replace(/\n/g, ' | ')}`);
-  if (/^spots available/i.test(title)) {
-    stats.alerts += 1;
-    stats.lastAlert = Date.now();
+  if (/save sent/i.test(title)) stats.sent += 1;
+  if (/spot saved/i.test(title)) {
+    stats.saved += 1;
+    stats.lastSaved = Date.now();
   }
   if (TG_VERBOSE || TELEGRAM_TITLES.some((re) => re.test(title))) telegram(`${title}\n${text}`);
 }
@@ -152,6 +175,7 @@ function onHud(text) {
   }
 }
 
+// Wraps the userscript with stand-ins for the Tampermonkey functions it uses.
 function buildInitScript() {
   const userscript = fs.readFileSync(path.join(__dirname, 'subgigs_script.js'), 'utf8');
   const env = JSON.stringify({ host: HOST, user: USER, pass: PASS });
@@ -161,6 +185,8 @@ function buildInitScript() {
     '  const ENV = ' + env + ';\n' +
     '  if (location.hostname !== ENV.host || window.top !== window) return;\n' +
     '\n' +
+    '  // GM storage -> localStorage (kept on the /data volume between restarts).\n' +
+    '  // Login comes from Railway env vars and is never written to the page.\n' +
     '  const GM_getValue = (key, fallback) => {\n' +
     '    if (key === "sg_user" && ENV.user) return ENV.user;\n' +
     '    if (key === "sg_pass" && ENV.pass) return ENV.pass;\n' +
@@ -193,6 +219,7 @@ function buildInitScript() {
     '      });\n' +
     '  };\n' +
     '\n' +
+    '  // Mirror the on-page badge into the Railway logs.\n' +
     '  let lastHud = "";\n' +
     '  setInterval(() => {\n' +
     '    const el = document.getElementById("sg-v18-hud");\n' +
@@ -207,6 +234,9 @@ function buildInitScript() {
     userscript +
     '\n  })(window, GM_getValue, GM_setValue, GM_notification, GM_registerMenuCommand, GM_xmlhttpRequest);\n' +
     '\n' +
+    '  // Headless Chrome can run this before <html> exists; the userscript expects it\n' +
+    '  // (Tampermonkey guarantees it). Page scripts cannot run before <html> either,\n' +
+    '  // so waiting for it still keeps the fetch hook ahead of the site.\n' +
     '  if (document.documentElement) runUserscript();\n' +
     '  else {\n' +
     '    const wait = new MutationObserver(() => {\n' +
@@ -222,6 +252,7 @@ function buildInitScript() {
 
 async function launch() {
   fs.mkdirSync(PROFILE, { recursive: true });
+  // A crashed Chrome can leave a lock behind and refuse to start.
   for (const f of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
     try { fs.rmSync(path.join(PROFILE, f), { force: true }); } catch (e) {}
   }
@@ -249,6 +280,7 @@ async function launch() {
     restart();
   });
   page.on('dialog', (d) => d.dismiss().catch(() => {}));
+  // The userscript prefixes its own diagnostics with [sg]; show them in the logs.
   page.on('console', (msg) => {
     const t = msg.text();
     if (t.startsWith('[sg]')) log(t);
@@ -271,14 +303,14 @@ async function restart() {
     await launch();
   } catch (e) {
     log('restart failed:', e.message);
-    process.exit(1);
+    process.exit(1); // Railway's restart policy brings it back
   } finally {
     restarting = false;
   }
 }
 
 function busy() {
-  return /AUTO LOGIN|RENEWING/.test(lastHud);
+  return /SAVE SENT|ARMED|WAITING FOR SPOT|AUTO LOGIN|RENEWING/.test(lastHud);
 }
 
 async function watchdog() {
@@ -314,6 +346,7 @@ async function main() {
   log('bot started');
   if (TG_VERBOSE) telegram('SubsGigs bot started on Railway. Send /status any time for a report.');
   if (STATUS_EVERY_MIN > 0) {
+    // First report 2 minutes after start (time to log in), then every N minutes.
     setTimeout(() => sendStatus('first check'), 2 * 60 * 1000);
     setInterval(() => sendStatus('scheduled check'), STATUS_EVERY_MIN * 60 * 1000);
   }
