@@ -1411,7 +1411,7 @@
             }
 
             const before = await beforePromise;
-            if (savedText(posted, text) || await countDropped(campaignId, before)) {
+            if (/"success":"Spot saved/i.test(text)) {
                 finishSaved(campaignId, started);
                 return 'saved';
             }
