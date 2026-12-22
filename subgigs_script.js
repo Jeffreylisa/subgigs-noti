@@ -2101,6 +2101,7 @@
     }
 
     async function verifyAndAlert(campaignId) {
+        if (window.__sgSpotsAvailableAlerts === false) return;
         alertChecking.add(campaignId);
         try {
             const left = await spotsLeft(campaignId);

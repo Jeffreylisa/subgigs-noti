@@ -4,10 +4,12 @@
 // Env vars (set them in Railway → Variables):
 //   SG_USERNAME          your X username (no @)            — required
 //   SG_PASSWORD          your SubsGigs password            — required
-//   TELEGRAM_BOT_TOKEN   optional. Telegram gets only "Spots available" (a live
-//                        campaign with spots you can still take), "Spot saved",
-//                        and login-failure warnings.
+//   TELEGRAM_BOT_TOKEN   optional. By default Telegram gets only "Spot saved"
+//                        (plus login-failure warnings).
 //   TELEGRAM_CHAT_ID     optional, your chat id
+//   TELEGRAM_SPOTS_AVAILABLE  optional, 1 = also send "Spots available" alerts
+//                        (a live campaign with spots you can still take;
+//                        default off)
 //   TELEGRAM_VERBOSE     optional, 1 = also send every script notice and the
 //                        startup message (the old behaviour)
 //   STATUS_EVERY_MIN     optional, Telegram status + screenshot every N minutes
@@ -32,6 +34,7 @@ const TG_API = (process.env.TELEGRAM_API || 'https://api.telegram.org').replace(
 const RESTART_HOURS = Number(process.env.RESTART_HOURS ?? 6);
 const STATUS_EVERY_MIN = Number(process.env.STATUS_EVERY_MIN ?? 0);
 const TG_VERBOSE = process.env.TELEGRAM_VERBOSE === '1';
+const TG_SPOTS_AVAILABLE = process.env.TELEGRAM_SPOTS_AVAILABLE === '1';
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -151,7 +154,8 @@ async function listenForCommands() {
 
 // Telegram gets only these. Everything else the script announces (save sent,
 // already entered, release counts, ...) stays in the Railway logs.
-const TELEGRAM_TITLES = [/^spots available/i, /^spot saved/i];
+const TELEGRAM_TITLES = [/^spot saved/i];
+if (TG_SPOTS_AVAILABLE) TELEGRAM_TITLES.push(/^spots available/i);
 
 function onNotify(title, text) {
   log(`[notify] ${title} — ${String(text).replace(/\n/g, ' | ')}`);
@@ -184,6 +188,7 @@ function buildInitScript() {
     '(() => {\n' +
     '  const ENV = ' + env + ';\n' +
     '  if (location.hostname !== ENV.host || window.top !== window) return;\n' +
+    '  window.__sgSpotsAvailableAlerts = ' + (TG_SPOTS_AVAILABLE ? 'true' : 'false') + ';\n' +
     '\n' +
     '  // GM storage -> localStorage (kept on the /data volume between restarts).\n' +
     '  // Login comes from Railway env vars and is never written to the page.\n' +
