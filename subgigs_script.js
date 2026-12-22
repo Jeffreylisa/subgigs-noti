@@ -996,9 +996,17 @@
         hud.textContent = `SG v18.9.34 | ${mode} | LAST: ${lastLatency}ms`;
     }
 
-    function notifySuccess(id) {
+    function notifySuccess(id, expiresAt) {
         playSuccessChime();
-        desktopNotice('Spot saved', `Claimed spot for campaign: ${id}`);
+        let text = `Claimed spot for campaign: ${id}\nhttps://subsgigs.com/campaigns/${id}`;
+        if (Number.isFinite(expiresAt)) {
+            const clock = new Date(expiresAt + 3600000);
+            const hh = String(clock.getUTCHours()).padStart(2, '0');
+            const mm = String(clock.getUTCMinutes()).padStart(2, '0');
+            const left = Math.max(0, Math.round((expiresAt - Date.now()) / 60000));
+            text += `\nHolds until ${hh}:${mm} (UTC+1), ~${left}m left`;
+        }
+        desktopNotice('Spot saved', text);
     }
 
     function showArmLabel(label) {
@@ -1333,6 +1341,39 @@
         }, wait + 40);
     }
 
+    // Confirm a save actually produced a live row in campaign_spot_reservations
+    // before declaring a spot held. Polls a few times to ride out replication
+    // lag right after the save POST. Never throws; a null (auth/network
+    // unavailable) lookup is never treated as saved.
+    async function verifyReservation(campaignId) {
+        try {
+            const me = userId();
+            let path = `/rest/v1/campaign_spot_reservations?select=campaign_id,profile_id,expires_at,released_at&campaign_id=eq.${encodeURIComponent(campaignId)}&released_at=is.null`;
+            if (me) path += `&profile_id=eq.${encodeURIComponent(me)}`;
+            let reachable = false;
+            const waits = [0, 450, 450];
+            for (let attempt = 0; attempt < 3; attempt++) {
+                if (waits[attempt]) await sleep(waits[attempt]);
+                const rows = await supabaseGet(path);
+                if (Array.isArray(rows)) {
+                    reachable = true;
+                    for (let i = 0; i < rows.length; i++) {
+                        const row = rows[i];
+                        const until = Date.parse(row && row.expires_at);
+                        if (row && row.campaign_id === campaignId && !row.released_at &&
+                            !(me && row.profile_id && row.profile_id !== me) &&
+                            Number.isFinite(until) && until > Date.now()) {
+                            return { verified: true, expiresAt: until, reachable: true };
+                        }
+                    }
+                }
+            }
+            return { verified: false, expiresAt: null, reachable };
+        } catch (e) {
+            return { verified: false, expiresAt: null, reachable: false };
+        }
+    }
+
     async function saveOnce(campaignId) {
         if (sessionPause || isSnagPage() || isLoginPage() || publicWait(campaignId)) return 'wait';
         if (Date.now() < vercelPauseUntil) return 'wait';
@@ -1412,8 +1453,16 @@
 
             const before = await beforePromise;
             if (/"success":"Spot saved/i.test(text)) {
-                finishSaved(campaignId, started);
-                return 'saved';
+                const check = await verifyReservation(campaignId);
+                if (check.verified) {
+                    finishSaved(campaignId, started, check.expiresAt);
+                    return 'saved';
+                }
+                formCache.delete(campaignId);
+                warnOnce(campaignId, `SAVE NOT HELD: HTTP ${posted.status}; response said Spot saved but no active row found in campaign_spot_reservations${check.reachable ? '' : ' (reservation lookup unavailable)'}`);
+                console.log(`[sg] SAVE NOT HELD ${campaignId} HTTP ${posted.status}: response said Spot saved but ${check.reachable ? 'no active row in campaign_spot_reservations' : 'reservation lookup unavailable'}`);
+                setHud('NOT HELD');
+                return 'retry';
             }
 
             const result = new DOMParser().parseFromString(text, 'text/html');
@@ -1447,8 +1496,9 @@
         }
     }
 
-    function finishSaved(campaignId, started) {
+    function finishSaved(campaignId, started, expiresAt) {
         rememberClaimed(campaignId);
+        if (Number.isFinite(expiresAt) && expiresAt > Date.now()) claimedUntil.set(campaignId, expiresAt);
         windows.delete(campaignId);
         holdingFull.delete(campaignId);
         fullSince.delete(campaignId);
@@ -1458,7 +1508,7 @@
         lastLatency = lastLatencyMs.toFixed(2);
         gmSet('sg_last_latency_ms', String(Math.round(lastLatencyMs)));
         renderHUD('SPOT CLAIMED');
-        notifySuccess(campaignId);
+        notifySuccess(campaignId, expiresAt);
         setTimeout(() => {
             if (!sessionPause && !saveInflight.size && !pursuing.size) renderHUD('READY');
         }, 3000);
