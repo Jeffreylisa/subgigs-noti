@@ -12,7 +12,9 @@
 //                        default off)
 //   TELEGRAM_VERBOSE     optional, 1 = also send every script notice and the
 //                        startup message (the old behaviour)
-//   STATUS_EVERY_MIN     optional, Telegram status + screenshot every N minutes
+//   SG_CAPACITY_POLL_MS  optional, ms between capacity checks (default 333 =
+//                        3 checks/sec; values below 100 are raised to 100)
+//   STATUS_EVERY_MIN    optional, Telegram status + screenshot every N minutes
 //                        (default 0 = off). Send /status to the bot any time.
 //   PROFILE_DIR          optional, default /data/profile (mount a volume at /data)
 //   RESTART_HOURS        optional, fresh browser every N hours (default 6, 0 = never)
@@ -35,6 +37,7 @@ const RESTART_HOURS = Number(process.env.RESTART_HOURS ?? 6);
 const STATUS_EVERY_MIN = Number(process.env.STATUS_EVERY_MIN ?? 0);
 const TG_VERBOSE = process.env.TELEGRAM_VERBOSE === '1';
 const TG_SPOTS_AVAILABLE = process.env.TELEGRAM_SPOTS_AVAILABLE === '1';
+const CAPACITY_POLL_MS = Number(process.env.SG_CAPACITY_POLL_MS || 0);
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -189,6 +192,9 @@ function buildInitScript() {
     '  const ENV = ' + env + ';\n' +
     '  if (location.hostname !== ENV.host || window.top !== window) return;\n' +
     '  window.__sgSpotsAvailableAlerts = ' + (TG_SPOTS_AVAILABLE ? 'true' : 'false') + ';\n' +
+    (Number.isFinite(CAPACITY_POLL_MS) && CAPACITY_POLL_MS > 0
+      ? '  window.__sgCapacityPollMs = ' + CAPACITY_POLL_MS + ';\n'
+      : '') +
     '\n' +
     '  // GM storage -> localStorage (kept on the /data volume between restarts).\n' +
     '  // Login comes from Railway env vars and is never written to the page.\n' +

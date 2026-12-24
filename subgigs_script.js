@@ -31,9 +31,18 @@
     // Login username/password are NOT stored here.
     // Tampermonkey menu → "Save SubsGigs login" stores them in the extension.
 
+    // Capacity check interval: window.__sgCapacityPollMs (set by runner.js
+    // from SG_CAPACITY_POLL_MS) or 333 ms = 3 checks/sec. Never below 100 ms.
+    const capacityPollMs = (() => {
+        const v = Number(window.__sgCapacityPollMs);
+        return Number.isFinite(v) && v > 0 ? Math.max(100, v) : 333;
+    })();
+
     const CONFIG = {
-        capacityPollMs: 200,
-        fullRetryMs: 2000,
+        capacityPollMs,
+        capacityMaxInflight: 3,
+        capacityFetchTimeoutMs: 3000,
+        fullRetryMs: 333,
         recatchDelayMs: 100,
         armTickMs: 5,
         armLeadMs: 0,
@@ -116,7 +125,9 @@
     let baselineReady = false;
     const alreadyOpen = new Set();
     const arrivedLive = new Set();
-    let capacityRunning = false;
+    let capacityInflight = 0;
+    let capacitySeq = 0;        // last poll started
+    let capacityAppliedSeq = 0; // newest poll whose result was applied
     let lastArmLabel = '';
 
     let vercelPauseUntil = 0;
@@ -1740,28 +1751,38 @@
         return String(text || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180);
     }
 
-    function fetchOpenSpots() {
+    function fetchOpenSpots(timeoutMs) {
         const url = `${CONFIG.supabaseUrl}/rest/v1/campaign_capacity?select=campaign_id,spots_left&spots_left=gt.0`;
-        return fetch(url, {
+        const ctrl = timeoutMs ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+        const opts = {
             cache: 'no-store',
             headers: {
                 apikey: CONFIG.supabaseKey,
                 Authorization: `Bearer ${CONFIG.supabaseKey}`,
                 Accept: 'application/json'
             }
-        }).then(async response => {
+        };
+        if (ctrl) opts.signal = ctrl.signal;
+        return fetch(url, opts).then(async response => {
             if (!response.ok) return null;
             const rows = await response.json();
             return Array.isArray(rows) ? rows : null;
-        }).catch(() => null);
+        }).catch(() => null).finally(() => {
+            if (timer) clearTimeout(timer);
+        });
     }
 
     async function pollCapacity() {
-        if (capacityRunning || isLoginPage()) return;
-        capacityRunning = true;
+        if (capacityInflight >= CONFIG.capacityMaxInflight || isLoginPage()) return;
+        capacityInflight++;
+        const seq = ++capacitySeq;
         try {
-            const rows = await fetchOpenSpots();
+            const rows = await fetchOpenSpots(CONFIG.capacityFetchTimeoutMs);
             if (!rows) return;
+            // Out-of-order reply: a newer poll already applied fresher data.
+            if (seq < capacityAppliedSeq) return;
+            capacityAppliedSeq = seq;
             capacityOkAt = Date.now();
             spotCounts.clear();
             rows.forEach(row => {
@@ -1786,7 +1807,7 @@
             });
         } catch (e) {
         } finally {
-            capacityRunning = false;
+            capacityInflight--;
         }
     }
 
@@ -2282,12 +2303,12 @@
         } catch (e) {}
     }
 
-    async function capacityLoop() {
-        while (true) {
-            const started = Date.now();
-            await pollCapacity();
-            await sleep(Math.max(0, CONFIG.capacityPollMs - (Date.now() - started)));
-        }
+    // Fixed cadence: START a capacity poll every capacityPollMs no matter how
+    // long earlier ones take. pollCapacity() itself caps how many run at once
+    // (capacityMaxInflight) and skips the tick when the cap is reached.
+    function capacityLoop() {
+        pollCapacity();
+        setInterval(pollCapacity, CONFIG.capacityPollMs);
     }
 
     async function boot() {
