@@ -96,6 +96,7 @@ function healthOf(hud) {
   if (/PAUSED|VERCEL/.test(hud)) return '🟠 paused by Vercel rate limit';
   if (/WS CLOSED|WS ERROR|WS INIT/.test(hud)) return '🟠 live connection dropped (reconnecting)';
   if (/SNAG|TOKEN RISK|RENEW|AUTO LOGIN/.test(hud)) return '🟡 renewing login';
+  if (/RETRYING/.test(hud)) return '🟠 save not accepted yet, retrying';
   return '🟢 running';
 }
 
@@ -185,7 +186,7 @@ function onHud(text) {
 // Wraps the userscript with stand-ins for the Tampermonkey functions it uses.
 function buildInitScript() {
   const userscript = fs.readFileSync(path.join(__dirname, 'subgigs_script.js'), 'utf8');
-  const env = JSON.stringify({ host: HOST, user: USER, pass: PASS });
+  const env = JSON.stringify({ host: HOST, user: USER, pass: PASS, run: processStartedAt });
 
   return (
     '(() => {\n' +
@@ -210,6 +211,11 @@ function buildInitScript() {
     '    if (key === "sg_user" || key === "sg_pass") return;\n' +
     '    try { localStorage.setItem("__gm_" + key, JSON.stringify(value)); } catch (e) {}\n' +
     '  };\n' +
+    '  // A new deploy may carry a corrected password: allow login tries again.\n' +
+    '  if (GM_getValue("sg_run", 0) !== ENV.run) {\n' +
+    '    GM_setValue("sg_run", ENV.run);\n' +
+    '    GM_setValue("sg_login_fails", 0);\n' +
+    '  }\n' +
     '  const GM_notification = (opts) => {\n' +
     '    try { window.__sgNotify(String(opts.title || ""), String(opts.text || "")); } catch (e) {}\n' +
     '  };\n' +
@@ -321,7 +327,7 @@ async function restart() {
 }
 
 function busy() {
-  return /SAVE SENT|ARMED|WAITING FOR SPOT|AUTO LOGIN|RENEWING/.test(lastHud);
+  return /SAVE SENT|RETRYING|ARMED|WAITING FOR SPOT|AUTO LOGIN|RENEWING/.test(lastHud);
 }
 
 async function watchdog() {

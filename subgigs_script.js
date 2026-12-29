@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SubsGigs Auto Save Engine v18.9.26 (Page Save)
 // @namespace    https://subsgigs-alpha.vercel.app/
-// @version      18.9.34-spot-alerts
+// @version      18.9.36-faster
 // @description  One save when a spot newly opens, sent through the page the same way the Save button sends it. Patched: fire-first save, latency lead, early form pre-fetch, save-back timed retry + form pre-warm while full, faster realtime reconnect, own-hold expiry re-catch, timing pre-learned when a campaign turns full, optimistic first fire on windowless drops.
 // @match        https://subsgigs-alpha.vercel.app/*
 // @run-at       document-start
@@ -43,12 +43,17 @@
         capacityMaxInflight: 3,
         capacityFetchTimeoutMs: 3000,
         fullRetryMs: 333,
+
+        // A save the server did not confirm is tried again while the spot is
+        // still open: [time since the first miss, gap between tries].
+        retrySteps: [[4 * 1000, 400], [20 * 1000, 1000], [2 * 60 * 1000, 5000], [10 * 60 * 1000, 30000]],
+        openSeenMaxMs: 10 * 60 * 1000, // how old the pre-restart spot list may be
         recatchDelayMs: 100,
         armTickMs: 5,
         armLeadMs: 0,
         armLeadMaxMs: 120,
         harvestMs: 250,
-        warmEveryMs: 15000,
+        warmAheadMs: 4000, // wake the site this long before a known opening
         absentMs: 1500,
         maintenanceInterval: 10 * 60 * 1000,
 
@@ -105,8 +110,6 @@
     const windows = new Map();
     const pursuing = new Set();
     const sentThisOpen = new Set();
-    const needRateRetry = new Set();
-    const rateRetried = new Set();
     const absentSince = new Map();
 
     // Spot alerts (section 7d)
@@ -133,7 +136,6 @@
     let vercelPauseUntil = 0;
     let vercelBackoffMs = CONFIG.vercelWaitMs;
     let vercelTold = false;
-    let rateTimer = 0;
 
     let hud = null;
     let pendingHud = null;
@@ -289,7 +291,6 @@
         recatchArmed.delete(campaignId);
         holdingFull.delete(campaignId);
         fullSince.delete(campaignId);
-        needRateRetry.delete(campaignId);
         windows.delete(campaignId);
         desktopNotice('Already entered — skipping', campaignId);
     }
@@ -335,7 +336,6 @@
         recatchArmed.delete(campaignId);
         holdingFull.delete(campaignId);
         fullSince.delete(campaignId);
-        needRateRetry.delete(campaignId);
         windows.delete(campaignId);
         sentThisOpen.add(campaignId);
     }
@@ -374,7 +374,7 @@
         }
         if (html) storeFormHtml(campaignId, html);
         recatchArmed.add(campaignId);
-        if (baselineReady) pursue(campaignId, false);
+        if (baselineReady) pursue(campaignId);
     }
 
     function isCampaignId(id) {
@@ -413,13 +413,11 @@
 
     function releaseExpiredHolds() {
         const now = Date.now();
-        // SAVE-BACK PRE-WARM: in the last second before one of your own
+        // SAVE-BACK PRE-WARM: in the last seconds before one of your own
         // holds lapses, make sure the save form is cached so the
         // re-catch POST can leave the instant the spot releases.
         claimedUntil.forEach((until, id) => {
-            if (until > now && until - now <= 1000 && !formCache.has(id) && !formMiss.has(id)) {
-                fetchForm(id, true).catch(() => {});
-            }
+            if (until > now && until - now <= CONFIG.warmAheadMs && !skipped(id)) warmBefore(id, until);
         });
         const due = [];
         claimedUntil.forEach((until, id) => {
@@ -435,8 +433,6 @@
             claimed.delete(id);
             alreadyOpen.delete(id);
             sentThisOpen.delete(id);
-            rateRetried.delete(id);
-            needRateRetry.delete(id);
             apiWarned.delete(id);
         });
         due.forEach(id => {
@@ -449,7 +445,7 @@
             // server decides whether the spot is truly free, and a
             // 'full' verdict hands over to the markFull retry loop.
             recatchArmed.add(id);
-            if (baselineReady) pursue(id, false);
+            if (baselineReady) pursue(id);
         });
     }
 
@@ -617,8 +613,6 @@
                 claimed.delete(id);
                 alreadyOpen.delete(id);
                 sentThisOpen.delete(id);
-                rateRetried.delete(id);
-                needRateRetry.delete(id);
                 apiWarned.delete(id);
                 holdBridge.delete(id);
                 // SAVE-BACK: the server released this hold early. Check you
@@ -646,7 +640,14 @@
     }
 
     function applyTiming(campaignId, timing) {
-        if (!timing || !timing.seconds || !Number.isFinite(timing.liveAt)) return;
+        if (!timing || !Number.isFinite(timing.liveAt)) return;
+        // Nobody can save before live_at, so with no priority window (or
+        // with priority access) that is the moment to wait for.
+        if (timing.liveAt > Date.now() && (!timing.seconds || userHasPriority)) {
+            noteWindow(campaignId, timing.liveAt, false, true);
+            return;
+        }
+        if (!timing.seconds) return;
         const endsAt = timing.liveAt + timing.seconds * 1000;
         if (endsAt <= Date.now()) return;
         noteWindow(campaignId, endsAt, !!userHasPriority, true);
@@ -1004,7 +1005,7 @@
             hud.style.color = '#9CA3AF';
         }
 
-        hud.textContent = `SG v18.9.34 | ${mode} | LAST: ${lastLatency}ms`;
+        hud.textContent = `SG v18.9.36 | ${mode} | LAST: ${lastLatency}ms`;
     }
 
     function notifySuccess(id, expiresAt) {
@@ -1037,6 +1038,7 @@
     function warnOnce(campaignId, message) {
         if (apiWarned.has(campaignId)) return;
         apiWarned.add(campaignId);
+        console.log(`[sg] ${replyClip(message)}`);
     }
 
     // Save action from both real clicks. The release click uses a different action id.
@@ -1095,18 +1097,23 @@
         for (let i = 0; i < cards.length; i++) {
             if (getCampaignId(cards[i]) !== campaignId) continue;
             const form = cards[i].querySelector('form') || cards[i].closest('form');
-            if (!form) continue;
+            if (!form || isReleaseForm(form)) continue;
             const stored = rememberForm(campaignId, fieldsFromForm(form));
             if (stored) return stored;
         }
         return null;
     }
 
+    // The Release form carries the same campaignId field as the Save form.
+    function isReleaseForm(form) {
+        return /release/i.test(form.textContent || '') || actionId(fieldsFromForm(form)) === RELEASE_ACTION;
+    }
+
     function findReserveForm(doc, campaignId) {
         const forms = doc.querySelectorAll ? doc.querySelectorAll('form') : [];
         for (let i = 0; i < forms.length; i++) {
             const input = forms[i].querySelector('input[name*="campaignId"]');
-            if (input && input.value === campaignId) return forms[i];
+            if (input && input.value === campaignId && !isReleaseForm(forms[i])) return forms[i];
         }
         return null;
     }
@@ -1326,30 +1333,84 @@
         const wait = vercelBackoffMs;
         vercelPauseUntil = Date.now() + wait;
         vercelBackoffMs = Math.min(vercelBackoffMs * 2, CONFIG.vercelWaitMaxMs);
-        needRateRetry.clear();
         setHud(`PAUSED ${Math.ceil(wait / 1000)}s`);
         if (!vercelTold) {
             vercelTold = true;
         }
     }
 
-    function scheduleRateRetry(wait) {
-        if (rateTimer) return;
-        rateTimer = setTimeout(() => {
-            rateTimer = 0;
-            if (Date.now() < vercelPauseUntil) {
-                scheduleRateRetry(Math.max(0, vercelPauseUntil - Date.now()));
-                return;
-            }
-            vercelTold = false;
-            if (sessionPause || isLoginPage() || isSnagPage()) return;
-            const ids = [...needRateRetry];
-            needRateRetry.clear();
-            ids.forEach(id => {
-                if (!openIds.has(id) || claimed.has(id) || unavailable.has(id) || holdingFull.has(id)) return;
-                pursue(id, true);
-            });
-        }, wait + 40);
+    // ==========================================
+    // 6b. KEEP TRYING WHILE THE SPOT IS OPEN
+    // ==========================================
+    // One timer per campaign. Stops when the spot is saved, full, closed,
+    // skipped or unavailable, or when CONFIG.retrySteps runs out.
+
+    const retries = new Map(); // campaign_id -> { since, timer }
+
+    function clearRetry(campaignId) {
+        const state = retries.get(campaignId);
+        if (!state) return;
+        clearTimeout(state.timer);
+        retries.delete(campaignId);
+        if (!retries.size && String(pendingHud).startsWith('RETRYING')) setHud('READY');
+    }
+
+    function scheduleRetry(campaignId) {
+        const now = Date.now();
+        const state = retries.get(campaignId) || { since: now, timer: 0 };
+        if (state.timer) return;
+        const step = CONFIG.retrySteps.find(item => now - state.since < item[0]);
+        if (!step) {
+            console.log(`[sg] giving up on ${campaignId} until it closes and reopens`);
+            recatchArmed.delete(campaignId);
+            clearRetry(campaignId);
+            return;
+        }
+        const wait = Math.max(step[1], vercelPauseUntil - now + 40);
+        state.timer = setTimeout(() => {
+            state.timer = 0;
+            runRetry(campaignId);
+        }, wait);
+        retries.set(campaignId, state);
+        if (now >= vercelPauseUntil) setHud('RETRYING SAVE');
+    }
+
+    function runRetry(campaignId) {
+        if (claimed.has(campaignId)) {
+            // An earlier try did land; the reservation just showed up late.
+            clearRetry(campaignId);
+            notifySuccess(campaignId, claimedUntil.get(campaignId));
+            return;
+        }
+        if (skipped(campaignId) || unavailable.has(campaignId) || holdingFull.has(campaignId)) {
+            clearRetry(campaignId);
+            return;
+        }
+        // Clearing the sent mark lets consider() fire again if the spot
+        // flickers, or if saves are paused right now.
+        sentThisOpen.delete(campaignId);
+        if (!openIds.has(campaignId) && !recatchArmed.has(campaignId)) {
+            clearRetry(campaignId);
+            return;
+        }
+        pursue(campaignId);
+        if (!pursuing.has(campaignId)) clearRetry(campaignId);
+    }
+
+    // The server's own words, for the logs. Repeats are logged once.
+    const lastReply = new Map();
+
+    function replyError(text) {
+        const found = String(text || '').match(/"(?:error|message)":"((?:[^"\\]|\\.){1,300})"/);
+        return found ? found[1] : '';
+    }
+
+    function logReply(campaignId, status, text) {
+        const line = `HTTP ${status}: ${replyError(text) || replyClip(text) || 'empty reply'}`;
+        if (lastReply.get(campaignId) === line) return;
+        if (lastReply.size > 500) lastReply.clear();
+        lastReply.set(campaignId, line);
+        console.log(`[sg] save not confirmed ${campaignId} ${line}`);
     }
 
     // Confirm a save actually produced a live row in campaign_spot_reservations
@@ -1385,6 +1446,40 @@
         }
     }
 
+    // Wakes the site's server and refreshes the save form shortly before a
+    // known opening, so the save itself does not pay for a cold start.
+    const warmedFor = new Map(); // campaign_id -> opening time already warmed for
+
+    function warmBefore(campaignId, opensAt) {
+        if (warmedFor.get(campaignId) === opensAt || sessionPause) return;
+        if (warmedFor.size > 500) warmedFor.clear();
+        warmedFor.set(campaignId, opensAt);
+        if (!claimed.has(campaignId)) {
+            fetchForm(campaignId, false).catch(() => {});
+            return;
+        }
+        // While you hold the spot its page offers Release, not Save, so only
+        // wake the server and check whether you have entered.
+        if (Date.now() < vercelPauseUntil) return;
+        fetchHtml(`${location.origin}/campaigns/${campaignId}`).then(html => {
+            if (html && ENTERED_RE.test(html)) markEntered(campaignId);
+        }).catch(() => {});
+    }
+
+    // How a spot was noticed, for the timing line in the logs.
+    const seenOpen = new Map(); // campaign_id -> { at, how }
+
+    function noteSeen(campaignId, how) {
+        if (!openIds.has(campaignId)) seenOpen.set(campaignId, { at: Date.now(), how });
+    }
+
+    function logTiming(campaignId, response, sentAt, replyMs) {
+        const seen = seenOpen.get(campaignId);
+        const before = seen ? `seen by ${seen.how}, sent ${sentAt - seen.at}ms later, ` : '';
+        const server = response.headers.get('x-vercel-id') || '?';
+        console.log(`[sg] timing ${campaignId}: ${before}reply in ${Math.round(replyMs)}ms, server ${server.split('::').slice(0, 2).join('>')}`);
+    }
+
     async function saveOnce(campaignId) {
         if (sessionPause || isSnagPage() || isLoginPage() || publicWait(campaignId)) return 'wait';
         if (Date.now() < vercelPauseUntil) return 'wait';
@@ -1411,6 +1506,7 @@
 
         saveInflight.add(campaignId);
         const started = performance.now();
+        const sentAt = Date.now();
         const postedPromise = pageFetch(detail ? `${location.origin}/campaigns/${campaignId}` : `${location.origin}/campaigns`, {
             method: 'POST',
             body,
@@ -1432,6 +1528,7 @@
         try {
             const posted = await postedPromise;
             const text = await posted.text();
+            logTiming(campaignId, posted, sentAt, performance.now() - started);
             const lower = text.toLowerCase();
 
             if (posted.status === 429 || posted.status === 502 || posted.status === 503 || /security checkpoint|too many requests/i.test(lower)) {
@@ -1449,7 +1546,7 @@
                 return 'full';
             }
 
-            if (/server action .* was not found|failed-to-find-server-action/i.test(text)) {
+            if (posted.headers.get('x-nextjs-action-not-found') || /server action\b.{0,80}\bnot found|failed.to.find.server.action/i.test(text)) {
                 liveAction = '';
                 liveKey = '';
                 formCache.delete(campaignId);
@@ -1463,6 +1560,7 @@
             }
 
             const before = await beforePromise;
+            if (!/"success":"Spot saved/i.test(text)) logReply(campaignId, posted.status, text);
             if (/"success":"Spot saved/i.test(text)) {
                 const check = await verifyReservation(campaignId);
                 if (check.verified) {
@@ -1495,11 +1593,19 @@
                 }
             }
 
+            // A rejection that waiting cannot fix: stop, do not keep asking.
+            if (/wallet|not eligible|banned|application required/i.test(replyError(text))) {
+                unavailable.add(campaignId);
+                setHud('NOT ELIGIBLE');
+                return 'full';
+            }
+
             formCache.delete(campaignId);
             warnOnce(campaignId, `<b>⚠️ SAVE UNCONFIRMED</b>\n\n<code>${campaignId}</code>\nHTTP ${posted.status}. Spots before: ${before == null ? '?' : before}.\n<code>${replyClip(text) || 'empty reply'}</code>`);
             setHud('SAVE UNCONFIRMED');
             return 'retry';
         } catch (e) {
+            console.log(`[sg] save request failed ${campaignId}: ${e && e.message}`);
             formCache.delete(campaignId);
             return 'retry';
         } finally {
@@ -1508,6 +1614,7 @@
     }
 
     function finishSaved(campaignId, started, expiresAt) {
+        clearRetry(campaignId);
         rememberClaimed(campaignId);
         if (Number.isFinite(expiresAt) && expiresAt > Date.now()) claimedUntil.set(campaignId, expiresAt);
         windows.delete(campaignId);
@@ -1525,41 +1632,31 @@
         }, 3000);
     }
 
-    async function pursue(campaignId, extra) {
+    async function pursue(campaignId) {
         if (skipped(campaignId)) return;
         if (claimed.has(campaignId) || unavailable.has(campaignId) || holdingFull.has(campaignId)) return;
         if (sessionPause || isLoginPage() || isSnagPage() || publicWait(campaignId)) return;
         if (Date.now() < vercelPauseUntil) return;
         if (!openIds.has(campaignId) && !recatchArmed.has(campaignId)) return;
 
-        if (extra) {
-            if (rateRetried.has(campaignId)) return;
-            rateRetried.add(campaignId);
-        } else if (sentThisOpen.has(campaignId)) {
-            return;
-        }
+        if (sentThisOpen.has(campaignId)) return;
         if (pursuing.has(campaignId)) return;
 
         sentThisOpen.add(campaignId);
         pursuing.add(campaignId);
         try {
-            let result = await saveOnce(campaignId);
-            if (result === 'wait' && !extra) {
+            const result = await saveOnce(campaignId);
+            if (result === 'wait') {
+                clearRetry(campaignId);
                 sentThisOpen.delete(campaignId);
                 return;
             }
-            if (result === 'stale' && !extra) {
-                sentThisOpen.delete(campaignId);
-            }
-            if (result === 'rate' && !extra) {
-                needRateRetry.add(campaignId);
-                // SAVE-BACK FIX: scheduleRateRetry() was defined but never
-                // called, and noteVercelLimit() clears the retry queue, so
-                // a save blocked by a Vercel hit was never retried. Wire
-                // the scheduler: when the pause lifts, pursue(id, true)
-                // fires the one saved retry for this open.
-                scheduleRateRetry(Math.max(0, vercelPauseUntil - Date.now()));
-            }
+            if (result === 'retry' || result === 'rate') scheduleRetry(campaignId);
+            else if (result === 'stale' || result === 'noform') {
+                // The site was updated: read the new save form, then go again.
+                await fetchForm(campaignId, true);
+                scheduleRetry(campaignId);
+            } else clearRetry(campaignId);
         } finally {
             pursuing.delete(campaignId);
         }
@@ -1576,7 +1673,13 @@
                     // If the optimistic shot below came back unconfirmed,
                     // release its sent mark so this properly-timed
                     // attempt can still fire at the real open.
-                    if (optimisticTried.has(campaignId)) sentThisOpen.delete(campaignId);
+                    if (optimisticTried.has(campaignId) && !retries.has(campaignId)) sentThisOpen.delete(campaignId);
+                    // Now that the start time is known, wait for it instead
+                    // of retrying early.
+                    if (publicWait(campaignId)) {
+                        clearRetry(campaignId);
+                        sentThisOpen.delete(campaignId);
+                    }
                     consider(campaignId);
                 });
             }
@@ -1589,7 +1692,7 @@
             // the true open.
             if (!countdownVisible && !optimisticTried.has(campaignId) && openIds.has(campaignId)) {
                 optimisticTried.add(campaignId);
-                pursue(campaignId, false);
+                pursue(campaignId);
             }
             return;
         }
@@ -1601,7 +1704,7 @@
         }
         if (publicWait(campaignId) || sessionPause || isSnagPage() || isLoginPage()) return;
         if (!openIds.has(campaignId) || Date.now() < vercelPauseUntil) return;
-        pursue(campaignId, false);
+        pursue(campaignId);
     }
 
     function markFull(campaignId) {
@@ -1636,8 +1739,6 @@
             sawEmpty.delete(id);
             fullSince.delete(id);
             sentThisOpen.delete(id);
-            rateRetried.delete(id);
-            needRateRetry.delete(id);
             apiWarned.delete(id);
             notifiedActive.delete(id);
         });
@@ -1660,8 +1761,6 @@
             sawEmpty.delete(id);
             fullSince.delete(id);
             sentThisOpen.delete(id);
-            rateRetried.delete(id);
-            needRateRetry.delete(id);
         });
 
         [...sentThisOpen].forEach(id => {
@@ -1669,8 +1768,6 @@
             const since = absentSince.get(id);
             if (since && now - since >= CONFIG.absentMs) {
                 sentThisOpen.delete(id);
-                rateRetried.delete(id);
-                needRateRetry.delete(id);
                 absentSince.delete(id);
             }
         });
@@ -1702,9 +1799,33 @@
         openIds = next;
     }
 
+    // Spots the bot is deliberately leaving alone, kept across restarts. After
+    // a restart, an open spot missing from this list opened (or was still
+    // being chased) while the browser was away, so it is treated as new.
+    const OPEN_SEEN_KEY = 'sg_open_seen';
+    let openSeenSavedAt = 0;
+
+    function saveOpenSeen() {
+        const now = Date.now();
+        if (now - openSeenSavedAt < 2000) return;
+        openSeenSavedAt = now;
+        const ids = [...openIds].filter(id => alreadyOpen.has(id) || skipped(id) || unavailable.has(id));
+        gmSet(OPEN_SEEN_KEY, JSON.stringify({ at: now, ids }));
+    }
+
+    function loadOpenSeen() {
+        try {
+            const seen = JSON.parse(gmGet(OPEN_SEEN_KEY, 'null'));
+            if (seen && Array.isArray(seen.ids) && Date.now() - seen.at < CONFIG.openSeenMaxMs) return new Set(seen.ids);
+        } catch (e) {}
+        return null;
+    }
+
     function takeBaseline(next) {
         baselineReady = true;
+        const seen = loadOpenSeen();
         next.forEach(id => {
+            if (seen && !seen.has(id)) arrivedLive.add(id);
             if (!arrivedLive.has(id)) alreadyOpen.add(id);
         });
         const fresh = [];
@@ -1773,10 +1894,21 @@
         });
     }
 
+    let pollCount = 0;
+    let pollTotalMs = 0;
+
+    function notePoll(ms) {
+        pollCount += 1;
+        if (pollCount > 60) return;
+        pollTotalMs += ms;
+        if (pollCount === 60) console.log(`[sg] spot check takes ${Math.round(pollTotalMs / 60)}ms on average, every ${CONFIG.capacityPollMs}ms`);
+    }
+
     async function pollCapacity() {
         if (capacityInflight >= CONFIG.capacityMaxInflight || isLoginPage()) return;
         capacityInflight++;
         const seq = ++capacitySeq;
+        const pollStarted = Date.now();
         try {
             const rows = await fetchOpenSpots(CONFIG.capacityFetchTimeoutMs);
             if (!rows) return;
@@ -1790,10 +1922,13 @@
                 if (row && row.campaign_id && n > 0) spotCounts.set(row.campaign_id, n);
             });
             const next = new Set(rows.map(row => row && row.campaign_id).filter(Boolean));
+            next.forEach(id => noteSeen(id, 'poll'));
+            notePoll(Date.now() - pollStarted);
             applyOpenSet(next);
             settle();
             const first = !baselineReady;
             const fresh = first ? takeBaseline(next) : null;
+            saveOpenSeen();
             if (sessionPause || isSnagPage() || Date.now() < vercelPauseUntil) return;
             if (first) {
                 fresh.forEach(id => consider(id));
@@ -1801,9 +1936,9 @@
             }
             openIds.forEach(id => consider(id));
             recatchArmed.forEach(id => {
-                if (claimed.has(id) || holdingFull.has(id) || pursuing.has(id)) return;
+                if (claimed.has(id) || holdingFull.has(id) || pursuing.has(id) || retries.has(id)) return;
                 sentThisOpen.delete(id);
-                pursue(id, false);
+                pursue(id);
             });
         } catch (e) {
         } finally {
@@ -1862,11 +1997,18 @@
                 if (generation !== wsGeneration) return;
                 try {
                     const data = JSON.parse(event.data);
+                    if (data.event === 'system' || (data.event === 'phx_reply' && data.ref === '1')) {
+                        console.log(`[sg] live updates: ${replyClip(JSON.stringify(data.payload))}`);
+                    }
                     if (data.event !== 'postgres_changes' || !data.payload || !data.payload.data) return;
                     const change = data.payload.data;
                     const record = change.record;
                     if (!record || !record.campaign_id) return;
                     const spots = Number(record.spots_left);
+                    if (spots > 0) {
+                        const lag = Date.now() - Date.parse(change.commit_timestamp);
+                        noteSeen(record.campaign_id, Number.isFinite(lag) ? `live update (${lag}ms after it opened)` : 'live update');
+                    }
                     rememberPresence(record.campaign_id, spots > 0);
                     settle();
                     if (!(spots > 0)) return;
@@ -1940,6 +2082,7 @@
             }
             const left = info.endsAt - now;
             if (left > armLeadMs()) {
+                if (left <= CONFIG.warmAheadMs) warmBefore(campaignId, info.endsAt);
                 if (soonest == null || left < soonest) soonest = left;
                 return;
             }
@@ -2268,8 +2411,6 @@
                 notifiedActive.clear();
                 notifiedPriority.clear();
                 sentThisOpen.clear();
-                needRateRetry.clear();
-                rateRetried.clear();
                 apiWarned.clear();
                 formCache.clear();
                 formMiss.clear();
